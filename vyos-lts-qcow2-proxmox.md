@@ -1,189 +1,156 @@
-# Building a VyOS qcow2 from source → Proxmox template
+# VyOS on Proxmox — build a qcow2 from source → cloud-init template
 
-Research notes + copy-paste scripts for producing a VyOS disk image from
-the official `vyos-build` toolkit and turning it into a Proxmox VM template.
-
----
-
-## The one thing that makes this different from the Parrot recipe
-
-The Parrot script you started from just `wget`s a ready-made `.qcow2`. **VyOS
-does not work that way.** Since VyOS 1.4, only the **rolling release** (the
-public `current` branch) ships free source and a public Debian package
-repository. **The source and prebuilt packages for the numbered LTS releases
-(1.4 "sagitta", 1.5 "circinus") are behind a paid subscription.**
-
-So there is no free URL to download a VyOS *LTS* qcow2 from. You have three
-honest options:
-
-| Path | What you get | Cost | How |
-|------|--------------|------|-----|
-| **A. Build rolling `current`** | The in-development next-LTS codebase, branded `1.5-rolling-…`. Functionally the same software the LTS is cut from. | Free | Public branch + public package mirror. **This is the recommended free path and what the build script below does.** |
-| **B. Build a real numbered LTS** | A genuine `1.4.x` / `1.5.x` image | Paid VyOS subscription | Clone the `sagitta`/`circinus` branch and point `--vyos-mirror` at your subscriber package mirror (the URL with your token). |
-| **C. Community self-built LTS** | An LTS-equivalent you compile every component package for yourself, bypassing the subscriber `.deb` mirror | Free, lots of effort | Out-of-tree community tooling (e.g. `naa0yama/vyos-build-lts`). Not officially supported. |
-
-The build step is therefore **mandatory** and is not a one-liner you can run on
-the Proxmox node alone — it needs Docker and ~20–40 min. The workflow is two
-stages:
-
-1. **Stage 1 — Build the qcow2** on any Debian/Ubuntu host with Docker.
-2. **Stage 2 — Import + templatize** on the Proxmox node (the Parrot-style
-   pastable block).
+The VyOS equivalent of the "download a qcow2, import, customize, templatize"
+Proxmox one-liner. End state: a Proxmox **template** with **qemu-guest-agent**
+and **cloud-init** working, ready to clone.
 
 ---
 
-## How the build actually works (verified against `vyos/vyos-build@current`)
+## Why it can't be a literal copy of the Parrot block
 
-* The build is driven by `./build-vyos-image <flavor>` inside the official
-  `vyos/vyos-build` container.
-* A **flavor** is a small TOML file in `data/build-flavors/`. The stock
-  `generic.toml` is literally just:
+The Parrot recipe works because Parrot publishes a ready-made `.qcow2` you can
+`wget`. Two facts break a line-for-line port to VyOS:
 
-  ```toml
-  # Generic (aka "universal") ISO image
-  image_format = "iso"
-  ```
+1. **There is no free downloadable VyOS *LTS* qcow2.** Since 1.4, only the
+   rolling release (`current` branch) ships free source + a public package
+   mirror. Numbered-LTS source, the `.deb` mirror, *and* the prebuilt qcow2
+   (on `support.vyos.io`) are **subscription-only**. → the *download* step
+   becomes a *build* step.
+2. **You can't `virt-customize --run-command 'apt-get install …'` into a VyOS
+   image.** VyOS is not a normal Debian rootfs — it's a read-only squashfs
+   live-image with a config overlay. So the Parrot trick of installing
+   `cloud-init` / `qemu-guest-agent` into the disk after import does not apply.
+   Instead:
+   - **`qemu-guest-agent` is baked in at build time** via the flavor's
+     `packages` array (official VyOS guidance).
+   - **cloud-init is already in the image**; the login + config is seeded
+     through cloud-init **`vyos_config_commands`**, not `apt`.
 
-* `image_format` accepts `iso`, `raw`, `qcow2`, `ova`, `ovf`. Selecting
-  `qcow2` builds the ISO internally, then converts it to a disk image.
-* Relevant `build-vyos-image` flags (confirmed from the script's argparse):
-  `--architecture {amd64,arm64}`, `--build-by`, `--version`, `--build-type`,
-  `--disk-size <GB>` (disk size for non-ISO formats), `--reuse-iso <file>`
-  (build extra formats from an existing ISO), `--vyos-mirror` (point at a
-  subscriber mirror for LTS), positional `build_flavor`.
-* A custom flavor can pull in extra packages with a top-level `packages` array,
-  e.g. `packages = ["qemu-guest-agent"]` — this is how you bake in the Proxmox
-  guest agent. (VyOS images already ship cloud-init support.)
+So Parrot's `virt-customize` stage collapses into "bake at build" +
+"seed via cloud-init". The block below does the whole thing.
 
 ---
 
-## Stage 1 — Build the qcow2 (run on a Docker host)
+## The block (run on the Proxmox node)
 
-Needs: Debian/Ubuntu, Docker, internet, ~15 GB free, ~30 min. Does **not** have
-to be the Proxmox node (though it can be if Docker is installed there).
+Mirrors the Parrot flow: prepare image → `qm create` → `import-from` →
+attach cloud-init → `qm template`. It builds the qcow2 from source with Docker
+(installs `docker.io` if missing), so it is self-contained on the PVE node. The
+build needs ~15 GB free and ~20–40 min.
 
 ```bash
 ( set -e
-BRANCH=current                       # free/public (rolling). For paid LTS use: sagitta (1.4) or circinus (1.5)
+# ---------- knobs ----------
+VMID=9010
+NAME=vyos
+BRANCH=current            # FREE rolling. Paid LTS: sagitta (1.4) or circinus (1.5) + --vyos-mirror
 ARCH=amd64
-BUILDER="me@example.net"
-VMDISK_GB=10
+DISK_GB=10
+STORAGE=local-lvm
+BUILDER="proxmox@local"
+WORK=/var/lib/vz/template/iso/vyos-build
 
-# 1. Get the build toolkit (matches the package mirror of the same branch)
-[ -d vyos-build ] || git clone -b "$BRANCH" --single-branch https://github.com/vyos/vyos-build
-cd vyos-build
+# ---------- 1. toolchain ----------
+command -v docker >/dev/null 2>&1 || { apt-get update; apt-get install -y docker.io; systemctl enable --now docker; }
 
-# 2. Define a Proxmox-friendly qcow2 flavor (qemu-guest-agent baked in)
+# ---------- 2. build the qcow2 from source (qemu-guest-agent baked in) ----------
+[ -d "$WORK/.git" ] || git clone -b "$BRANCH" --single-branch https://github.com/vyos/vyos-build "$WORK"
+cd "$WORK"
 cat > data/build-flavors/proxmox.toml <<'EOF'
-# Proxmox-friendly qcow2: qemu guest agent baked in, cloud-init already present
+# Proxmox-friendly qcow2: guest agent baked in; cloud-init already in the image
 image_format = "qcow2"
 packages = ["qemu-guest-agent"]
 EOF
-
-# 3. Build inside the official container.
-#    --privileged + /dev are needed because qcow2 creation uses loop devices.
-#    For a PAID LTS build add:  --vyos-mirror "https://<your-subscriber-mirror>/"
-docker run --rm --privileged \
-  -v "$(pwd)":/vyos -v /dev:/dev -w /vyos \
+#   For a PAID LTS build add to the line below:  --vyos-mirror "https://<token>@<subscriber-mirror>/"
+docker run --rm --privileged -v "$WORK":/vyos -v /dev:/dev -w /vyos \
   vyos/vyos-build:"$BRANCH" \
-  bash -c "sudo ./build-vyos-image --architecture $ARCH --build-by '$BUILDER' --disk-size $VMDISK_GB proxmox"
+  bash -c "sudo ./build-vyos-image --architecture $ARCH --build-by '$BUILDER' --disk-size $DISK_GB proxmox"
+IMG=$(readlink -f "$(find build -maxdepth 1 -name '*.qcow2' | head -n1)")
+[ -n "$IMG" ] && [ -f "$IMG" ] || { echo "build produced no qcow2"; exit 1; }
+echo "BUILT: $IMG"
 
-# 4. Show the artifact
-IMG=$(find build -maxdepth 1 -name '*.qcow2' | head -n1)
-echo "BUILT: $(readlink -f "$IMG")"
-)
-```
+# ---------- 3. cloud-init seed (VyOS qcow2 ships with NO default user) ----------
+pvesm set local --content images,rootdir,vztmpl,backup,iso,snippets >/dev/null 2>&1 || true
+mkdir -p /var/lib/vz/snippets
+cat > /var/lib/vz/snippets/vyos-${VMID}.yaml <<'EOF'
+#cloud-config
+vyos_config_commands:
+  - set system host-name 'vyos'
+  - set service ssh port '22'
+  - set interfaces ethernet eth0 address 'dhcp'
+  - set system login user vyos authentication plaintext-password 'vyos'
+EOF
 
-The result lands in `vyos-build/build/vyos-<version>-<arch>.qcow2`. Copy it to
-the Proxmox node, e.g.:
-
-```bash
-scp vyos-build/build/vyos-*.qcow2 root@proxmox:/var/lib/vz/template/iso/vyos.qcow2
-```
-
----
-
-## Stage 2 — Import to Proxmox + make a template (run on the PVE node)
-
-Parrot-style, idempotent, self-contained. Point `QCOW` at the file you copied
-over. Defaults to SeaBIOS/i440fx (VyOS is happy there); a UEFI variant is noted
-below.
-
-```bash
-( set -e
-VMID=9010
-NAME=vyos
-STORAGE=local-lvm
-QCOW=/var/lib/vz/template/iso/vyos.qcow2     # the qcow2 you built in Stage 1
-
-[ -f "$QCOW" ] || { echo "missing $QCOW"; exit 1; }
-if qm status "$VMID" >/dev/null 2>&1; then qm destroy "$VMID" --purge; fi
-
-qm create "$VMID" --name "$NAME" --memory 2048 --cores 2 --cpu host \
+# ---------- 4. create VM, import disk, attach cloud-init ----------
+if qm status $VMID >/dev/null 2>&1; then qm destroy $VMID --purge; fi
+qm create $VMID --name "$NAME" --memory 2048 --cores 2 --cpu host \
   --net0 virtio,bridge=vmbr0 --scsihw virtio-scsi-pci --ostype l26 \
-  --agent enabled=1 --serial0 socket --vga serial0
-qm set "$VMID" --scsi0 "${STORAGE}:0,import-from=$QCOW"
-qm set "$VMID" --ide2 "${STORAGE}:cloudinit"
-qm set "$VMID" --boot order=scsi0
-qm template "$VMID"
-echo "TEMPLATE $VMID READY"
+  --agent enabled=1 --serial0 socket
+qm set $VMID --scsi0 ${STORAGE}:0,import-from="$IMG"
+qm set $VMID --ide2 ${STORAGE}:cloudinit
+qm set $VMID --boot order=scsi0
+qm set $VMID --cicustom "user=local:snippets/vyos-${VMID}.yaml"
+
+# ---------- 5. templatize ----------
+qm template $VMID
+echo "TEMPLATE $VMID REBUILT OK"
 )
 ```
 
-### Logging in — VyOS qcow2 has NO default user
-
-The VyOS disk image ships with **no preconfigured account**, so you must seed
-one via cloud-init before first boot, or you'll have no way in. Two ways:
-
-* **Quick (Proxmox native fields)** — works for SSH key / password:
-  ```bash
-  qm set 9010 --ciuser vyos --cipassword 'changeme' --sshkeys ~/.ssh/id_ed25519.pub
-  qm set 9010 --ipconfig0 ip=dhcp
-  ```
-* **Full VyOS config via cloud-init user-data** — VyOS's cloud-init also
-  accepts `vyos_config_commands` (a list of `set …` config lines). Put a YAML
-  snippet on the node and attach it:
-  ```bash
-  qm set 9010 --cicustom "user=local:snippets/vyos-user.yaml"
-  ```
-  Keep network config out of user-data; let Proxmox's `--ipconfig0` handle it.
-
-Then clone the template normally (`qm clone 9010 <newid> --name r1`) and boot.
-
-### UEFI variant (optional)
-
-If you want UEFI instead of SeaBIOS, add `--bios ovmf --machine q35` to
-`qm create` and an EFI disk:
+Clone and boot:
 
 ```bash
-qm set 9010 --efidisk0 ${STORAGE}:0,efitype=4m,pre-enrolled-keys=0
+qm clone 9010 200 --name r1 && qm start 200      # then: ssh vyos@<dhcp-ip>  (password: vyos)
 ```
-
-VyOS images are hybrid (boot under both), so SeaBIOS is the simpler default.
 
 ---
 
-## Gotchas / notes
+## Line-by-line: Parrot block → VyOS block
 
-* **Build host ≠ NFS/SMB.** `vyos-build` must run on a local filesystem; the
-  container fails on network shares.
-* **Branch ↔ mirror must match.** The `vyos-build` branch you clone determines
-  which package mirror it pulls from. `current` → public rolling packages.
-  `sagitta`/`circinus` → subscriber mirror (will 401/403 without a token).
-* **`--cpu host`** ties the template to that CPU; use `--cpu x86-64-v2-AES`
-  for portability across mixed Proxmox hosts.
-* **qemu-guest-agent** is baked in by the custom flavor above; `--agent
-  enabled=1` turns it on so Proxmox sees the guest IP / can do clean shutdowns.
+| Parrot step | VyOS equivalent |
+|---|---|
+| `wget … Parrot.qcow2.zip` + sha256 + unzip | **Build** the qcow2 from `vyos-build` in Docker (no free LTS download exists) |
+| `qm create … --bios ovmf --machine q35` + `efidisk0` | `qm create` SeaBIOS/i440fx (VyOS images are hybrid; UEFI optional — see below) |
+| `qm set --scsi0 …,import-from=$IMG` | identical |
+| `virt-customize … apt-get install cloud-init qemu-guest-agent …` | **not possible** on VyOS → `qemu-guest-agent` baked via flavor `packages`; cloud-init already present |
+| `--upload …/90-pve-datasource.cfg` (NoCloud,ConfigDrive) | VyOS cloud-init already reads the Proxmox NoCloud drive (`--ide2 …:cloudinit`) |
+| `cloud-init clean` + reset machine-id/ssh keys | unnecessary — a fresh build is already clean |
+| (login baked in the source image) | **VyOS has no default user** → seeded via `vyos_config_commands` |
+| `qm template 9003` | `qm template $VMID` (identical) |
+
+---
+
+## Notes / gotchas
+
+* **`vyos_config_commands` format:** one full `set`/`delete` command per line,
+  values in single quotes; cloud-init runs `commit` + `save` automatically.
+  Replace the seed config with your real router config (firewall, NAT, VLANs…).
+* **Why `--cicustom` and not `--ciuser`/`--cipassword`:** VyOS users live in the
+  config, not `/etc/passwd`, so Proxmox's generic `ciuser` doesn't create a
+  working VyOS login — `vyos_config_commands` does. `--cicustom` needs the
+  `snippets` content type on `local`, which the block enables.
+* **Network:** brought up by `set interfaces ethernet eth0 address 'dhcp'` in
+  user-data. Keep network config here rather than also setting `--ipconfig0` —
+  feeding network config from both the datasource renderer *and* user-data can
+  conflict on VyOS.
+* **`--cpu host`** ties the template to that host's CPU; use
+  `--cpu x86-64-v2-AES` for portability across mixed Proxmox nodes.
+* **Build elsewhere?** If you'd rather not build on the PVE node, run sections
+  1–2 on any Docker host, `scp` the resulting qcow2 over, set `IMG=/path/...`,
+  and run sections 3–5 only.
+* **Branch ↔ mirror must match.** `current` → public rolling packages.
+  `sagitta`/`circinus` → subscriber mirror (401/403 without a token); use the
+  matching container tag (`vyos/vyos-build:sagitta`) and `--vyos-mirror`.
+* **UEFI variant:** add `--bios ovmf --machine q35` to `qm create` and
+  `qm set $VMID --efidisk0 ${STORAGE}:0,efitype=4m,pre-enrolled-keys=0`.
 
 ---
 
 ### Sources
 
-* VyOS docs — Build VyOS (rolling): <https://docs.vyos.io/en/rolling/contributing/build-vyos.html>
-* VyOS docs — Build VyOS (1.5 circinus LTS): <https://docs.vyos.io/en/1.5/contributing/build-vyos.html>
-* VyOS blog — Introducing the image build flavor system: <https://blog.vyos.io/introducing-the-image-build-flavor-system>
-* `vyos/vyos-build` (`current` branch): `data/build-flavors/generic.toml`, `scripts/image-build/build-vyos-image` — <https://github.com/vyos/vyos-build>
+* VyOS blog — image build flavor system (qcow2 + `packages = ["qemu-guest-agent"]`): <https://blog.vyos.io/introducing-the-image-build-flavor-system>
+* VyOS docs — Build VyOS / rolling: <https://docs.vyos.io/en/rolling/contributing/build-vyos.html>
 * VyOS docs — Running on Proxmox: <https://docs.vyos.io/en/rolling/installation/virtual/proxmox.html>
-* VyOS docs — cloud-init: <https://docs.vyos.io/en/latest/automation/cloud-init.html>
-* Proxmox VE — Cloud-Init Support: <https://pve.proxmox.com/wiki/Cloud-Init_Support>
-* Community LTS self-build reference: <https://github.com/naa0yama/vyos-build-lts>
+* VyOS docs — cloud-init / `vyos_config_commands`: <https://docs.vyos.io/en/latest/automation/cloud-init.html>
+* `vyos/vyos-build@current` — `data/build-flavors/generic.toml`, `scripts/image-build/build-vyos-image`: <https://github.com/vyos/vyos-build>
+* Proxmox VE — Cloud-Init custom config / snippets: <https://pve.proxmox.com/wiki/Cloud-Init_Support>
